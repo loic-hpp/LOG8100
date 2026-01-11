@@ -1,0 +1,7 @@
+organization=log8100-group-19
+projectKey=log8100-group-19_tp1
+serverUrl=https://sonarcloud.io
+serverVersion=8.0.0.67610
+dashboardUrl=https://sonarcloud.io/dashboard?id=log8100-group-19_tp1
+ceTaskId=AZl6KQASCPS-DY5xn0ic
+ceTaskUrl=https://sonarcloud.io/api/ce/task?id=AZl6KQASCPS-DY5xn0ic

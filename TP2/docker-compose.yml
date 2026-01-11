@@ -1,0 +1,31 @@
+
+version: "2.1"
+services:
+  app:
+    build:
+      context: ./
+      dockerfile: nodeDockerfile
+    restart: always
+    container_name: app
+    ports:
+      - 9090:9090
+    depends_on:
+      postgres_db:
+        condition: service_healthy
+    env_file:
+      - ./vars.env
+
+  postgres_db:
+    restart: always
+    image: postgres:13
+    container_name: database
+    ports:
+      - "5432:5432"
+    env_file:
+      - ./vars.env
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dvna"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s

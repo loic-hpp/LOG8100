@@ -1,0 +1,170 @@
+---
+- name: Install base deps on all nodes
+  hosts: all
+  become: yes
+  tasks:
+    - name: Disable swap
+      command: swapoff -a
+      when: ansible_swaptotal_mb > 0
+
+    - name: Ensure swap is disabled in fstab
+      replace:
+        path: /etc/fstab
+        regexp: '(^.*\sswap\s.*$)'
+        replace: '# \\1'
+      ignore_errors: yes
+
+    - name: Install apt dependencies
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+          - conntrack
+        state: present
+        update_cache: yes
+
+    - name: Persist br_netfilter in /etc/modules-load.d
+      copy:
+        dest: /etc/modules-load.d/k8s.conf
+        content: |
+          br_netfilter
+          overlay
+
+    - name: Load br_netfilter module
+      command: modprobe br_netfilter
+      args:
+        warn: false
+
+    - name: Ensure sysctl settings for Kubernetes
+      sysctl:
+        name: net.bridge.bridge-nf-call-iptables
+        value: "1"
+        state: present
+        sysctl_set: yes
+        reload: yes
+
+    - name: Install containerd
+      apt:
+        name: containerd
+        state: present
+        update_cache: yes
+
+    - name: Generate default containerd config and restart
+      shell: |
+        mkdir -p /etc/containerd
+        containerd config default > /etc/containerd/config.toml
+        systemctl restart containerd
+      args:
+        creates: /etc/containerd/config.toml
+
+    - name: Add Kubernetes apt key
+      shell: |
+        curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.30/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+      args:
+        creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+    - name: Add Kubernetes apt repo
+      copy:
+        dest: /etc/apt/sources.list.d/kubernetes.list
+        content: |
+          deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.30/deb/ /
+      notify: apt_update
+
+    - name: Install kubeadm kubelet kubectl
+      apt:
+        name:
+          - kubeadm
+          - kubelet
+          - kubectl
+        state: present
+        update_cache: yes
+
+  handlers:
+    - name: apt_update
+      apt:
+        update_cache: yes
+
+- name: Initialize master node
+  hosts: master
+  become: yes
+  tasks:
+    - name: Enable IP forwarding
+      sysctl:
+        name: net.ipv4.ip_forward
+        value: "1"
+        state: present
+        sysctl_set: yes
+        reload: yes
+
+    - name: Initialize kubeadm (only once)
+      ansible.builtin.shell: >
+        kubeadm init --pod-network-cidr=10.244.0.0/16
+        --apiserver-advertise-address={{ hostvars[inventory_hostname]['ansible_default_ipv4']['address'] }}
+      args:
+        creates: /etc/kubernetes/admin.conf
+      register: kubeadm_init_output
+
+    - name: Ensure kubeconfig directory exists for azureuser
+      file:
+        path: /home/azureuser/.kube
+        state: directory
+        owner: azureuser
+        mode: '0700'
+
+    - name: Copy admin.conf to azureuser kubeconfig
+      copy:
+        remote_src: yes
+        src: /etc/kubernetes/admin.conf
+        dest: /home/azureuser/.kube/config
+        owner: azureuser
+        mode: '0644'
+
+    - name: Deploy Flannel CNI
+      kubernetes.core.k8s:
+        state: present
+        kubeconfig: /etc/kubernetes/admin.conf
+        definition:
+          url: https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml
+      when: kubeadm_init_output is changed
+
+    - name: Remove the Control Plane taint (Allow scheduling pods)
+      ansible.builtin.shell: |
+        # K8s 1.25+ taint
+        kubectl taint node log8100-tp3-master node-role.kubernetes.io/control-plane-
+        # Legacy K8s taint
+        kubectl taint node log8100-tp3-master node-role.kubernetes.io/master-
+      args:
+        warn: false
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+
+    - name: Install pip3
+      apt:
+        name: python3-pip
+        state: present
+        update_cache: yes
+
+    - name: Install Python kubernetes client on master
+      ansible.builtin.pip:
+        name: kubernetes
+        executable: pip3
+
+    - name: Copy kubernetes.yml to /home/azureuser/kubernetes_webgoat.yaml
+      copy:
+        src: "{{ playbook_dir }}/kubernetes.yml"
+        dest: /home/azureuser/kubernetes_webgoat.yaml
+        owner: azureuser
+        group: azureuser
+        mode: '0644'
+    
+    - name: Deploy WebGoat application
+      kubernetes.core.k8s:
+        kubeconfig: /etc/kubernetes/admin.conf
+        state: present
+        src: "/home/azureuser/kubernetes_webgoat.yaml"
+      tags: webgoat
+
+

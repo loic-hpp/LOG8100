@@ -1,0 +1,16 @@
+# TODO Fix here
+
+FROM node:carbon
+
+WORKDIR /app
+
+COPY . .
+
+# Install app dependencies not from cache nor host
+RUN rm -rf node_modules package-lock.json
+RUN npm cache clean --force
+RUN npm install --build-from-source
+
+EXPOSE 9090
+
+CMD ["npm", "start"]

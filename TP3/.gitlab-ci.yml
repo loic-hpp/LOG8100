@@ -1,0 +1,176 @@
+variables:
+  SONAR_USER_HOME: "${CI_PROJECT_DIR}/.sonar"  # Defines the location of the analysis task cache
+  GIT_DEPTH: "0"  # Tells git to fetch all the branches of the project, required by the analysis task
+
+include:
+  - template: Jobs/Container-Scanning.latest.gitlab-ci.yml
+  - template: Security/DAST.gitlab-ci.yml
+  - template: Security/SAST.gitlab-ci.yml
+
+#Analyse SAST seulement pour les MRs
+semgrep-sast:
+  rules:
+    - if: '$CI_MERGE_REQUEST_IID'
+
+#Analyse des conteneurs seulement pour les MRs
+container_scanning:
+  dependencies:
+    - build-image
+  variables:
+    CS_IMAGE: "$DOCKER_USERNAME/webgoat:latest"
+    CS_DOCKERFILE_PATH: "Dockerfile"
+  rules:
+    - if: '$CI_MERGE_REQUEST_IID'
+
+stages:
+  - build
+  - push-image
+  - validate_issue
+  - test
+  - deploy_test
+  - dast
+  - deploy_prod
+
+# Vérifie que le titre et la description de la MR font référence à une issue
+check_mr_issue_link:
+  stage: validate_issue
+  script:
+    - 'echo "$CI_MERGE_REQUEST_TITLE $CI_MERGE_REQUEST_DESCRIPTION" | grep -qE "(Closes|Fixes|Resolves) #[0-9]+" || (echo "❌ The MR must reference an issue with Closes #ID, Fixes #ID, or Resolves #ID" && exit 1)'
+
+  rules:
+    - if: '$CI_MERGE_REQUEST_IID'
+
+# Build et push de l'image Docker
+build-image:
+  stage: build
+  image: ubuntu:22.04
+  services:
+    - docker:dind
+  variables:
+    DOCKER_DRIVER: overlay2
+    DOCKER_HOST: "tcp://docker:2375"
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    # Install Java 25 (Temurin) inside docker:latest
+    - apt-get update
+    - apt-get install -y wget tar curl gnupg lsb-release
+
+    - wget https://download.oracle.com/java/25/latest/jdk-25_linux-x64_bin.tar.gz -O jdk.tar.gz
+    - mkdir -p /opt/jdk-25
+    - tar -xzf jdk.tar.gz --strip-components=1 -C /opt/jdk-25
+    - rm jdk.tar.gz
+
+    - export JAVA_HOME="/opt/jdk-25"
+    - export PATH="$JAVA_HOME/bin:$PATH"
+    - java -version
+
+    - curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /usr/share/keyrings/docker.gpg
+    - echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
+        > /etc/apt/sources.list.d/docker.list
+    - apt-get update
+    - apt-get install -y docker-ce-cli
+    - docker version
+
+    # Ensure docker client works
+    - docker info || true
+    - docker version
+
+  script:
+    - echo "--- Java is installed ---"
+    - java -version
+    
+    - echo "--- Docker is installed ---"
+    - docker version
+
+    # Build your JAR
+    - chmod +x mvnw
+    - ./mvnw clean install || true
+
+    # Build docker image
+    - docker login -u "$DOCKER_USERNAME" -p "$DOCKER_TOKEN"
+    - docker build -f Dockerfile -t "$DOCKER_USERNAME/webgoat:latest" .
+    - docker push "$DOCKER_USERNAME/webgoat:latest"
+  rules:
+    - if: '$CI_MERGE_REQUEST_IID'
+
+# Analyse SonarCloud seulement pour les MRs
+sonarcloud-check:
+  stage: test
+  image: maven:3.9.11-eclipse-temurin-25
+  cache:
+    policy: pull-push
+    key: "sonar-cache-$CI_COMMIT_REF_SLUG"
+    paths:
+      - "${SONAR_USER_HOME}/cache"
+      - sonar-scanner/
+  script:
+    - mvn spotless:apply && mvn -DskipTests=true -DskipITs=true verify -DskipWebgoatStart=true org.sonarsource.scanner.maven:sonar-maven-plugin:sonar
+  rules:
+    - if: '$CI_MERGE_REQUEST_IID'
+
+
+# Scan docker image with trivy
+trivy-container-scan:
+  stage: test
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  script:
+    - trivy image --severity HIGH,CRITICAL "$DOCKER_USERNAME/webgoat:latest"
+  rules:
+    - if: '$CI_MERGE_REQUEST_IID'
+  dependencies:
+    - build-image
+
+# deploy-to-test:
+#   stage: deploy_test
+#   before_script:
+#     - apk add --no-cache openssh docker-cli
+#     - echo "$TEST_SERVER_KEY" > test_key.pem
+#     - chmod 400 test_key.pem
+#   script:
+#     - echo "Déploiement sur le serveur EC2"
+#     - |
+#       ssh -i test_key.pem -o StrictHostKeyChecking=no $USER@$TEST_HOST "
+#         docker pull $DOCKER_USERNAME/webgoat:latest &&
+#         docker stop webgoat || true &&
+#         docker rm webgoat || true &&
+#         docker run -d \
+#           --name webgoat \
+#           --restart always \
+#           -p $TEST_PORT:$TEST_PORT \
+#           $DOCKER_USERNAME/webgoat:latest
+#       "
+
+dast:
+  variables:
+    DAST_TARGET_URL: "http://$TEST_HOST:$TEST_PORT"
+    DAST_AUTH_URL: "http://$TEST_HOST:$TEST_PORT/WebGoat/login"
+    DAST_AUTH_USERNAME: $USERNAME
+    DAST_AUTH_PASSWORD: $PASSWORD
+    DAST_AUTH_USERNAME_FIELD: "id:exampleInputEmail1"
+    DAST_AUTH_PASSWORD_FIELD: "id:exampleInputPassword1"
+    DAST_AUTH_SUBMIT_FIELD: "css:button[type='submit']"
+    DAST_AUTH_EXCLUDE_URLS: "http://$TEST_HOST:$TEST_PORT/logout"
+  # dependencies:
+  #   - deploy-to-test
+  rules:
+    - if: '$CI_MERGE_REQUEST_IID'
+
+deploy-webgoat:
+  stage: deploy_prod
+  image: cytopia/ansible:latest
+  before_script:
+    - apk update
+    - apk add openssh-client
+  script:
+    - ansible --version
+    - mkdir -p ~/.ssh
+    - echo "$PROD_SERVER_KEY" > ~/.ssh/log8100.tp3.equipe19_key
+    - chmod 400 ~/.ssh/log8100.tp3.equipe19_key
+    - ssh-keyscan $PROD_HOST >> ~/.ssh/known_hosts
+    - cd deployment/Ansible/ && ansible-playbook -i inventory.ini deploy_cluster.yml --tags webgoat
+  dependencies:
+    - dast
+  rules:
+    - if: '$CI_MERGE_REQUEST_IID'
